@@ -131,6 +131,17 @@ PI30_BLOCK_MAP: Dict[str, str] = {
 #: content-free frames satisfy the detection threshold on their own.
 PI30_UNATTRIBUTED_NAMES = frozenset({"Ezgh", "TWfA", "W7EX", "u51Q"})
 
+# PI31* dongle captured 2026-12-30. Keep this mapping separate from PI30.
+# Only replies with identifiable structure are mapped. No guesses for other blocks.
+PI31_BLOCK_MAP: Dict[str, str] = {
+    "fg6l": "QPI",
+    "64nl": "QPIRI",
+    "9bps": "QPIGS",
+    "KTHf": "QVFW",
+}
+PI31_SHAPE_PREDICATES: Dict[str, Callable[[Sequence[str]], bool]] = {}
+
+
 
 def _exact_tokens(count: int) -> Callable[[Sequence[str]], bool]:
     return lambda tokens: len(tokens) == count
@@ -210,6 +221,11 @@ PI30_SHAPE_PREDICATES: Dict[str, Callable[[Sequence[str]], bool]] = {
 #: envelope and the CRC but not the field order, and decoding it as PI30 would publish
 #: wrong numbers that look entirely plausible.
 PI30_PROTOCOL_ID = "PI30"
+PI31_PROTOCOL_ID = "PI31"
+
+# PI31 replies have the same leading measurement positions as the captured
+# PI30 replies, but the later fields are not assumed compatible.
+
 
 #: A payload must carry at least this many verified frames, covering at least half its
 #: blocks, before the protocol can be recognised at all.
@@ -390,6 +406,11 @@ _QPIRI_FIELDS = (
     Field(24, "pi30_pv_power_balance", _PV_BALANCE),
 )
 
+# Conservative PI31 subset: no status bits, PV fields, battery settings, or
+# unsupported enums until independently validated.
+_PI31_QPIGS_FIELDS = tuple(field for field in _QPIGS_FIELDS if field.index <= 10)
+_PI31_QPIRI_FIELDS = tuple(field for field in _QPIRI_FIELDS if field.index <= 6)
+
 #: QBEQI, equalisation. Fields 5 and 7 are reserved in PI30MAX §2.20 and not decoded. The
 #: portal pins 2, 6 and 8 by value; the other five agree with it but share their value
 #: with another field, so their positions rest on the specification. QBEQI appears in
@@ -534,6 +555,30 @@ def _shape_ok(name: str, payload: bytes) -> bool:
         return False
 
 
+def _pi31_shape_ok(name: str, payload: bytes) -> bool:
+    tokens = tokenise(payload)
+    if name == "fg6l":
+        return tokens == [PI31_PROTOCOL_ID]
+    if name == "64nl":
+        return len(tokens) == 25 and all(_as_float(t) is not None for t in tokens[:7])
+    if name == "9bps":
+        return 21 <= len(tokens) <= 24 and all(_as_float(t) is not None for t in tokens[:11])
+    if name == "KTHf":
+        return len(tokens) == 1 and bool(re.fullmatch(r"VERFW:[0-9.]+", tokens[0]))
+    return False
+
+
+def _pi31_detect(blocks: Dict[str, bytes], verified: Dict[str, bytes]) -> Optional[Pi30Detection]:
+    # Never activate the PI31 decoder unless this same payload identifies itself.
+    if not _pi31_shape_ok("fg6l", verified.get("fg6l", b"")):
+        return None
+    mapped = tuple(sorted(name for name, payload in verified.items()
+                          if name in PI31_BLOCK_MAP and _pi31_shape_ok(name, payload)))
+    enough = len(verified) >= MIN_VERIFIED_FRAMES and len(verified) * 2 >= len(blocks)
+    verdict = PI30 if enough and len(mapped) >= MIN_MAPPED_NAMES else UNKNOWN_NAMES
+    return Pi30Detection(verdict, len(verified), len(blocks), mapped, False)
+
+
 def detect(blocks: Dict[str, bytes]) -> Pi30Detection:
     """What this payload is, on the evidence it carries. Never raises.
 
@@ -545,6 +590,10 @@ def detect(blocks: Dict[str, bytes]) -> Pi30Detection:
     """
     total = len(blocks or {})
     verified = verified_payloads(blocks)
+
+    pi31 = _pi31_detect(blocks, verified)
+    if pi31 is not None:
+        return pi31
 
     vetoed = False
     protocol = verified.get("cCft")
@@ -597,23 +646,29 @@ def decode(blocks: Dict[str, bytes]) -> Pi30Decode:
         return Pi30Decode(values, context, "", False, detection)
 
     verified = verified_payloads(blocks)
-    rated_va = _rated_va(verified)
+    is_pi31 = _pi31_shape_ok("fg6l", verified.get("fg6l", b""))
+    rated_va = None if is_pi31 else _rated_va(verified)
     signature_parts = ["", "", ""]
     had_qpigs = False
 
     for name, payload in verified.items():
-        query = PI30_BLOCK_MAP.get(name)
-        if query is None or not _shape_ok(name, payload):
+        query = (PI31_BLOCK_MAP if is_pi31 else PI30_BLOCK_MAP).get(name)
+        shape_ok = _pi31_shape_ok(name, payload) if is_pi31 else _shape_ok(name, payload)
+        if query is None or not shape_ok:
             continue
         try:
             tokens = tokenise(payload)
             if query == "QPIGS":
                 had_qpigs = True
-                _qpigs(tokens, rated_va, values)
-                signature_parts[1] = tokens[16] if len(tokens) > 16 else ""
-                signature_parts[2] = tokens[20] if len(tokens) > 20 else ""
+                if is_pi31:
+                    _positional(tokens, _PI31_QPIGS_FIELDS, values)
+                else:
+                    _qpigs(tokens, rated_va, values)
+                if not is_pi31:
+                    signature_parts[1] = tokens[16] if len(tokens) > 16 else ""
+                    signature_parts[2] = tokens[20] if len(tokens) > 20 else ""
             elif query == "QPIRI":
-                _positional(tokens, _QPIRI_FIELDS, values)
+                _positional(tokens, _PI31_QPIRI_FIELDS if is_pi31 else _QPIRI_FIELDS, values)
             elif query == "QBEQI":
                 _positional(tokens, _QBEQI_FIELDS, values)
             elif query == "QMOD":
