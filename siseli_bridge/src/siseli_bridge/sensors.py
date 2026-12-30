@@ -7,6 +7,27 @@ def sensor(name: str, **kwargs) -> Dict[str, object]:
 
 
 SENSORS: Dict[str, Dict[str, object]] = {
+    # PI31: independently validated subset of Voltronic query responses.
+    "pi30_grid_v": sensor("PI31 - Grid Voltage", unit="V", device_class="voltage", state_class="measurement", icon="mdi:transmission-tower"),
+    "pi30_grid_hz": sensor("PI31 - Grid Frequency", unit="Hz", device_class="frequency", state_class="measurement", icon="mdi:current-ac"),
+    "pi30_ac_out_v": sensor("PI31 - Output Voltage", unit="V", device_class="voltage", state_class="measurement", icon="mdi:power-plug"),
+    "pi30_ac_out_hz": sensor("PI31 - Output Frequency", unit="Hz", device_class="frequency", state_class="measurement", icon="mdi:current-ac"),
+    "pi30_ac_out_va": sensor("PI31 - Output Apparent Power", unit="VA", device_class="apparent_power", state_class="measurement", icon="mdi:flash"),
+    "pi30_ac_out_w": sensor("PI31 - Output Active Power", unit="W", device_class="power", state_class="measurement", icon="mdi:home-lightning-bolt"),
+    "pi30_load_pct": sensor("PI31 - Output Load", unit="%", state_class="measurement", icon="mdi:gauge"),
+    "pi30_bus_v": sensor("PI31 - Bus Voltage", unit="V", device_class="voltage", state_class="measurement", icon="mdi:flash-triangle", entity_category="diagnostic"),
+    "pi30_bat_v": sensor("PI31 - Battery Voltage", unit="V", device_class="voltage", state_class="measurement", icon="mdi:battery"),
+    "pi30_bat_charge_current": sensor("PI31 - Battery Charging Current", unit="A", device_class="current", state_class="measurement", icon="mdi:battery-plus"),
+    "pi30_bat_cap": sensor("PI31 - Battery Capacity", unit="%", device_class="battery", state_class="measurement", icon="mdi:battery-high"),
+    "pi30_rated_grid_v": sensor("PI31 - Rated Grid Voltage", unit="V", device_class="voltage", icon="mdi:transmission-tower", entity_category="diagnostic"),
+    "pi30_rated_grid_current": sensor("PI31 - Rated Grid Current", unit="A", device_class="current", icon="mdi:current-ac", entity_category="diagnostic"),
+    "pi30_rated_ac_out_v": sensor("PI31 - Rated Output Voltage", unit="V", device_class="voltage", icon="mdi:power-plug", entity_category="diagnostic"),
+    "pi30_rated_ac_out_hz": sensor("PI31 - Rated Output Frequency", unit="Hz", device_class="frequency", icon="mdi:current-ac", entity_category="diagnostic"),
+    "pi30_rated_ac_out_current": sensor("PI31 - Rated Output Current", unit="A", device_class="current", icon="mdi:current-ac", entity_category="diagnostic"),
+    "pi30_rated_ac_out_va": sensor("PI31 - Rated Output Apparent Power", unit="VA", device_class="apparent_power", icon="mdi:flash", entity_category="diagnostic"),
+    "pi30_rated_ac_out_w": sensor("PI31 - Rated Output Active Power", unit="W", device_class="power", icon="mdi:flash", entity_category="diagnostic"),
+    "pi30_firmware_version": sensor("PI31 - Firmware Version", icon="mdi:chip", entity_category="diagnostic"),
+
     # Info / identity
     "dtu_id": sensor("Device Info - Collector ID", icon="mdi:identifier", entity_category="diagnostic"),
     "model_code": sensor("Device Info - Device Type", icon="mdi:identifier", entity_category="diagnostic"),
