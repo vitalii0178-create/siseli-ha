@@ -2363,6 +2363,20 @@ class SolarParser:
                 return False
 
             state = SolarParser._try_ascii_schema(blocks)
+            if not state:
+                # Voltronic PI30/PI31 uses CRC-checked query replies rather than
+                # the original inverter's ASCII block schema. Feed verified values
+                # into the same state/discovery/MQTT path as other telemetry.
+                pi_result = pi30.decode(blocks)
+                if pi_result.detection.verdict == pi30.PI30 and pi_result.values:
+                    state = dict(pi_result.values)
+                    log_kv(
+                        "[PI30/PI31 TELEMETRY]",
+                        level="info",
+                        topic=source_topic,
+                        decoded_fields=len(state),
+                        mapped_names=len(pi_result.detection.mapped_names),
+                    )
             if state:
                 # The collector id travels in the MQTT topic of this very payload, so
                 # it is per-payload evidence like any block field.
