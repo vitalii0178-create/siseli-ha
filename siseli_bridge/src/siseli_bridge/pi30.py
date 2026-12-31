@@ -406,10 +406,17 @@ _QPIRI_FIELDS = (
     Field(24, "pi30_pv_power_balance", _PV_BALANCE),
 )
 
-# Conservative PI31 subset: no status bits, PV fields, battery settings, or
-# unsupported enums until independently validated.
+# PI31: retain the confirmed live measurements. Later QPIGS positions (PV,
+# temperature, status) are intentionally withheld until a daylight capture.
 _PI31_QPIGS_FIELDS = tuple(field for field in _QPIGS_FIELDS if field.index <= 10)
-_PI31_QPIRI_FIELDS = tuple(field for field in _QPIRI_FIELDS if field.index <= 6)
+
+# The captured PI31 QPIRI reply has the same first 15 positional fields as
+# standard QPIRI. Publish numeric battery/charging settings, but do not infer
+# enumerated operating priorities or later model-specific positions.
+_PI31_QPIRI_SAFE_INDICES = frozenset(range(0, 12)) | {13, 14}
+_PI31_QPIRI_FIELDS = tuple(
+    field for field in _QPIRI_FIELDS if field.index in _PI31_QPIRI_SAFE_INDICES
+)
 
 #: QBEQI, equalisation. Fields 5 and 7 are reserved in PI30MAX §2.20 and not decoded. The
 #: portal pins 2, 6 and 8 by value; the other five agree with it but share their value
