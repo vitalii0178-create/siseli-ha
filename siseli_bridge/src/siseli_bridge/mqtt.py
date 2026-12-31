@@ -1,17 +1,29 @@
 import json
 from typing import Dict
 
+import time
+
 import paho.mqtt.client as mqtt
 
+from . import params as _params
 from . import state as _state
 from .config import *
-from .loggers import log, log_error_always
-from .sensors import (
-    SENSOR_GROUP_TITLES,
-    SENSORS,
-    get_group_title,
-    get_sensor_group,
-)
+from .config import ENABLE_PARAM_CONTROLS
+from .loggers import log
+from .sensors import SENSORS, get_group_title, get_grouped_sensor_keys, get_sensor_group
+
+# Minimum interval (seconds) between manual RPC sends triggered from HA.
+# Prevents a retained-message replay storm or a button mash from flooding
+# the inverter dongle with dev_rpc requests.
+_MANUAL_RPC_MIN_INTERVAL = 2.0
+_last_manual_rpc_ts: float = 0.0
+_PARAM_WRITE_MIN_INTERVAL = 2.0
+_last_param_write_ts: float = 0.0
+# A DTU restart drops the dongle for a minute or two, so the restart
+# button gets a longer throttle than a parameter write: it exists to stop
+# an accidental double-tap, not to rate-limit real use.
+_RESTART_MIN_INTERVAL = 30.0
+_last_restart_ts: float = 0.0
 
 _SECTION_PREFIXES = (
     "Device Info - ",
@@ -58,28 +70,6 @@ def availability_topic_for_group(group: str) -> str:
     return f"{AVAILABILITY_TOPIC}/{group}"
 
 
-def wire_identity() -> Dict[str, object]:
-    """Identity the inverter reports about itself, for the HA device registry.
-
-    Home Assistant shows these on the device page header, which is where a user looks
-    for a firmware version -- the bridge decodes one the vendor portal itself leaves
-    blank, and it was buried in a diagnostic sensor. model is left as the configured
-    MODEL_NAME because the user chose it; the wire's model code goes to hw_version so
-    nothing configured is overridden.
-
-    Read from the shared state, which load_cached_state has already populated by the
-    time discovery is published. On a first-ever start there is no cache and these are
-    simply omitted; the next reconnect republishes discovery with them.
-    """
-    snapshot = _state.snapshot_state()
-    fields = {
-        "sw_version": snapshot.get("firmware_version"),
-        "hw_version": snapshot.get("model_code"),
-        "serial_number": snapshot.get("dtu_id"),
-    }
-    return {k: str(v) for k, v in fields.items() if v}
-
-
 def device_info(group: str) -> Dict[str, object]:
     if group == "main":
         return {
@@ -87,7 +77,6 @@ def device_info(group: str) -> Dict[str, object]:
             "name": DEVICE_NAME,
             "manufacturer": MANUFACTURER,
             "model": MODEL_NAME,
-            **wire_identity(),
         }
     group_title = get_group_title(group)
     group_device_id = device_id_for_group(group)
@@ -134,17 +123,17 @@ def publish_sensor_discovery(key: str) -> None:
         "unique_id": f"{group_device_id}_{key}",
         "state_topic": state_topic_for_group(group),
         "value_template": f"{{{{ value_json.{key} }}}}",
-        # Every entity points at the single last-will topic. paho supports exactly
-        # one will, so per-group availability meant a broker-detected disconnect
-        # marked only the 12 main-group entities unavailable while the other ~191
-        # kept showing their last values as though they were live.
-        "availability_topic": AVAILABILITY_TOPIC,
+        "availability_topic": availability_topic_for_group(group),
         "payload_available": "online",
         "payload_not_available": "offline",
         "device": device_info(group),
-        "icon": meta.get("icon"),
     }
 
+    # Only send an icon when one is defined. Sending "icon": null -- or a
+    # static icon -- would override Home Assistant's dynamic device_class
+    # icon (e.g. the battery level icon that changes with the state).
+    if meta.get("icon"):
+        payload["icon"] = meta["icon"]
     if meta.get("unit"):
         payload["unit_of_measurement"] = meta["unit"]
     if meta.get("device_class"):
@@ -155,243 +144,355 @@ def publish_sensor_discovery(key: str) -> None:
         payload["entity_category"] = meta["entity_category"]
     if "enabled_by_default" in meta:
         payload["enabled_by_default"] = bool(meta["enabled_by_default"])
-    if EXPIRE_AFTER_SEC:
-        # Backstop for the watchdog itself dying. Every publish rewrites all groups
-        # from one snapshot, so no group can expire while telemetry is flowing.
-        payload["expire_after"] = EXPIRE_AFTER_SEC
 
     client.publish(topic, json.dumps(payload), retain=True)
     _state.PUBLISHED_SENSOR_KEYS.add(key)
+
+
+# Every key in SENSORS is published. Keeping a second hand-maintained list
+# here caused silent drift: keys the parser produced were dropped because
+# nobody remembered to add them, leaving entities stuck on "unknown".
+ACTIVE_KEYS = set(SENSORS)
+
+
+MANUAL_RPC_COMMAND_TOPIC = f"{DEVICE_ID}/cmd/manual_rpc"
+MANUAL_RPC_PRESS_PAYLOAD = "PRESS"
+MANUAL_PAYLOAD_COMMAND_TOPIC = f"{DEVICE_ID}/cmd/manual_payload"
+RESTART_DTU_COMMAND_TOPIC = f"{DEVICE_ID}/cmd/restart_dtu"
+RESTART_DTU_PRESS_PAYLOAD = "PRESS"
+PARAM_STATE_TOPIC = f"{DEVICE_ID}/params/state"
+PARAM_COMMAND_PREFIX = f"{DEVICE_ID}/cmd/param/"
+
+
+def param_command_topic(key: str) -> str:
+    return f"{PARAM_COMMAND_PREFIX}{key}"
+
+
+def publish_manual_rpc_button_discovery() -> None:
+    """Register a HA button that sends one dev_rpc request using the known
+    working template -- the quick/default option."""
+    group_device_id = device_id_for_group("main")
+    topic = f"{MQTT_DISCOVERY_PREFIX}/button/{group_device_id}/manual_rpc/config"
+    payload = {
+        "name": display_sensor_name("RPC Poll (plantilla)"),
+        "unique_id": f"{group_device_id}_manual_rpc",
+        "command_topic": MANUAL_RPC_COMMAND_TOPIC,
+        "payload_press": MANUAL_RPC_PRESS_PAYLOAD,
+        "availability_topic": availability_topic_for_group("main"),
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": device_info("main"),
+        "icon": "mdi:send",
+    }
+    client.publish(topic, json.dumps(payload), retain=True)
+
+
+def publish_restart_dtu_button_discovery() -> None:
+    """Register a HA button that reboots the DTU (dongle), reproducing the
+    portal's own Restart button.  Gated behind ENABLE_PARAM_CONTROLS like
+    the other cloud-backed controls: in normal mode a press is served by
+    the portal API (cloud_api.restart_dtu), which needs the configured
+    portal credentials; in isolated mode the local proxy replays the
+    captured restart envelope instead."""
+    if not ENABLE_PARAM_CONTROLS:
+        return
+    group_device_id = device_id_for_group("main")
+    topic = f"{MQTT_DISCOVERY_PREFIX}/button/{group_device_id}/restart_dtu/config"
+    payload = {
+        "name": display_sensor_name("Restart DTU"),
+        "unique_id": f"{group_device_id}_restart_dtu",
+        "command_topic": RESTART_DTU_COMMAND_TOPIC,
+        "payload_press": RESTART_DTU_PRESS_PAYLOAD,
+        "availability_topic": availability_topic_for_group("main"),
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": device_info("main"),
+        "icon": "mdi:restart",
+    }
+    client.publish(topic, json.dumps(payload), retain=True)
+
+
+def publish_manual_payload_text_discovery() -> None:
+    """Register a HA text field where you can type an arbitrary payload
+    (JSON or raw text) and have it sent straight to the inverter's dev_rpc
+    topic -- for probing what commands it does/doesn't respond to. Missing
+    't'/'s' transaction fields are auto-filled if you send a JSON object,
+    so you only need to type the part you're testing, e.g.:
+      {"c":5,"b":{"ct":[{"cn":"OgBU"}]}}
+    Non-JSON text is sent verbatim as raw bytes."""
+    group_device_id = device_id_for_group("main")
+    topic = f"{MQTT_DISCOVERY_PREFIX}/text/{group_device_id}/manual_payload/config"
+    payload = {
+        "name": display_sensor_name("RPC Manual (JSON o texto libre)"),
+        "unique_id": f"{group_device_id}_manual_payload",
+        "command_topic": MANUAL_PAYLOAD_COMMAND_TOPIC,
+        "mode": "text",
+        "max": 255,
+        "availability_topic": availability_topic_for_group("main"),
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": device_info("main"),
+        "icon": "mdi:code-json",
+    }
+    client.publish(topic, json.dumps(payload), retain=True)
+
+
+def publish_param_discovery() -> None:
+    """Publish Home Assistant discovery for phase-1 parameter controls."""
+
+    if not ENABLE_PARAM_CONTROLS:
+        return
+
+    group_device_id = device_id_for_group("main")
+    for key, meta in _params.CATALOG.items():
+        base_payload = {
+            "name": display_sensor_name(str(meta["name"])),
+            "unique_id": f"{group_device_id}_param_{key}",
+            "state_topic": PARAM_STATE_TOPIC,
+            "value_template": f"{{{{ value_json.{key} }}}}",
+            "command_topic": param_command_topic(key),
+            "availability_topic": availability_topic_for_group("main"),
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device_info("main"),
+        }
+
+        if meta["kind"] == "number":
+            topic = f"{MQTT_DISCOVERY_PREFIX}/number/{group_device_id}/{key}/config"
+            payload = dict(base_payload)
+            payload.update(
+                {
+                    "min": meta["min"],
+                    "max": meta["max"],
+                    "step": meta["step"],
+                    "unit_of_measurement": meta["unit"],
+                    "mode": "box",
+                }
+            )
+        elif meta["kind"] == "select":
+            topic = f"{MQTT_DISCOVERY_PREFIX}/select/{group_device_id}/{key}/config"
+            payload = dict(base_payload)
+            payload["options"] = list(meta["options"].keys())  # type: ignore[attr-defined]
+        else:
+            log(f"[PARAM] Skipping discovery for unsupported kind {meta['kind']!r} ({key})", level="warning")
+            continue
+
+        client.publish(topic, json.dumps(payload), retain=True)
+
+
+def publish_param_state() -> None:
+    """Publish the latest telemetry-confirmed parameter values, retained."""
+
+    if not ENABLE_PARAM_CONTROLS:
+        return
+    values = _params.current_display_values()
+    result = client.publish(PARAM_STATE_TOPIC, json.dumps(values), retain=True)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        log(
+            f"[PARAM] State publish was not queued (rc={result.rc})",
+            level="warning",
+        )
 
 
 def publish_discovery() -> None:
     for key in sorted(SENSORS.keys()):
         publish_sensor_discovery(key)
 
-    # The watchdog's current verdict, never a literal. on_connect calls this on every
-    # reconnect, so publishing True here re-marked a stale bridge as available and the
-    # edge-triggered watchdog could never take it back.
-    publish_availability(_state.AVAILABILITY_ONLINE)
+    publish_manual_rpc_button_discovery()
+    publish_manual_payload_text_discovery()
+    publish_restart_dtu_button_discovery()
+    publish_param_discovery()
+
+    for group in get_grouped_sensor_keys():
+        client.publish(availability_topic_for_group(group), "online", retain=True)
     _state.DISCOVERY_PUBLISHED = True
-    log("[HA MQTT] Discovery published", level="info")
+    log(f"[HA MQTT] Discovery published for {len(SENSORS)} sensors", level="info")
 
 
-def publish_availability(online: bool) -> None:
-    """Set the single availability topic that every entity references."""
-    client.publish(AVAILABILITY_TOPIC, "online" if online else "offline", retain=True)
-
-
-def stale_discovery_topics(device_id=None) -> set:
-    """Discovery topics this configuration will never publish to again.
-
-    A key's group is baked into both the discovery topic and the unique_id, so when
-    the grouping changed (v2.5.21 moved the calculated sensors onto the main device)
-    the old retained config stayed on the broker and Home Assistant kept the orphan
-    entity alive alongside the new one, frozen at its last value.
-
-    Scope is deliberately narrow: regrouping orphans only. Every sensor that is still
-    declared keeps its config, including the ones with no decode path.
-    """
-    target = device_id or DEVICE_ID
-    # Built from the real mapping: "main" maps to the bare device id, so a literal
-    # "<id>_main" is a topic no version has ever written and must not be swept.
-    group_ids = {
-        target if group == "main" else "%s_%s" % (target, group)
-        for group in SENSOR_GROUP_TITLES
-    }
-    candidates = {
-        "%s/sensor/%s/%s/config" % (MQTT_DISCOVERY_PREFIX, gid, key)
-        for key in SENSORS
-        for gid in group_ids
-    }
-    if target != DEVICE_ID:
-        return candidates
-    live = {
-        "%s/sensor/%s/%s/config"
-        % (MQTT_DISCOVERY_PREFIX, device_id_for_group(get_sensor_group(key)), key)
-        for key in SENSORS
-    }
-    return candidates - live
-
-
-def _read_discovery_marker() -> Dict[str, object]:
-    try:
-        with open(DISCOVERY_MARKER_FILE, "r") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def cleanup_stale_discovery() -> int:
-    """Clear retained discovery configs orphaned by a regrouping or a rename.
-
-    Idempotent and gated by a marker file so it runs once rather than on every
-    reconnect. The marker lives outside state.json, because that file is merged
-    wholesale into LAST_STATE at boot and any key added here would be republished as
-    though it were a sensor reading.
-    """
-    if not DISCOVERY_CLEANUP or _state.DISCOVERY_CLEANED:
-        return 0
-
-    marker = _read_discovery_marker()
-    previous_id = marker.get("device_id")
-    already_done = (
-        marker.get("schema") == 1
-        and previous_id == DEVICE_ID
-        and marker.get("discovery_prefix") == MQTT_DISCOVERY_PREFIX
-    )
-    if already_done:
-        _state.DISCOVERY_CLEANED = True
-        return 0
-
-    topics = stale_discovery_topics()
-    if previous_id and previous_id != DEVICE_ID:
-        topics |= stale_discovery_topics(previous_id)
-
-    # Availability topics from before every entity shared one.
-    legacy_availability = {
-        availability_topic_for_group(group) for group in SENSOR_GROUP_TITLES
-    } - {AVAILABILITY_TOPIC}
-
-    for topic in sorted(topics) + sorted(legacy_availability):
-        client.publish(topic, "", retain=True)
-
-    try:
-        _state.atomic_write_json(
-            DISCOVERY_MARKER_FILE,
-            {
-                "schema": 1,
-                "device_id": DEVICE_ID,
-                "discovery_prefix": MQTT_DISCOVERY_PREFIX,
-            },
-        )
-    except Exception as exc:
-        log("[HA MQTT] Could not record discovery cleanup marker: %s" % exc, level="warning")
-
-    _state.DISCOVERY_CLEANED = True
-    cleared = len(topics) + len(legacy_availability)
-    log("[HA MQTT] Cleared %d stale discovery topics" % cleared, level="info")
-    return cleared
-
-
-def publish_grouped_state(state_payload: Dict[str, object]) -> bool:
-    """Publish one state topic per device group. True when every publish was accepted.
-
-    The return value exists because paho does not raise when the broker is gone: a
-    QoS 0 publish on a disconnected client returns MQTT_ERR_NO_CONN and the message is
-    dropped. Every call site used to discard that, so the bridge reported "Published to
-    HA" for payloads that reached nothing.
-    """
+def publish_grouped_state(state_payload: Dict[str, object]) -> None:
     grouped_state: Dict[str, Dict[str, object]] = {}
-    for key, value in list(state_payload.items()):
+    for key, value in state_payload.items():
+        # Never publish keys without a matching discovery config -- they would
+        # show up in HA as orphaned/unknown entities.
+        if key not in ACTIVE_KEYS:
+            continue
         group = get_sensor_group(key)
         grouped_state.setdefault(group, {})[key] = value
 
-    delivered = True
     for group, payload in grouped_state.items():
-        try:
-            result = client.publish(
-                state_topic_for_group(group), json.dumps(payload), retain=MQTT_RETAIN
+        result = client.publish(state_topic_for_group(group), json.dumps(payload), retain=MQTT_RETAIN)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            log(
+                f"[HA MQTT ERROR] State publish for group={group} was not queued (rc={result.rc})",
+                level="warning",
             )
-        except Exception as exc:
-            # Without this the exception unwinds into parse_payload's handler and is
-            # printed as [PARSER ERROR] -- a broker fault attributed to the decoder.
-            log_error_always(f"[HA MQTT ERROR] Publish to {group} failed: {exc}")
-            return False
-        if getattr(result, "rc", 0) != 0:
-            delivered = False
-    return delivered
-
-
-def broker_is_connected() -> bool:
-    """Whether the client currently has a live connection to the broker."""
-    try:
-        return bool(client.is_connected())
-    except Exception:
-        return False
-
-
-#: The KIND of connection failure currently being reported, or None while connected.
-#: A kind rather than a bool, so a repeat stays silent while a CHANGE of kind still gets
-#: its line -- an unreachable broker that later starts refusing credentials is new
-#: information, and a bool cannot express that. Written only from the paho network
-#: thread, which is the single caller of all three callbacks below.
-LAST_CONNECT_FAILURE = None
 
 
 def on_connect(_client, _userdata, _flags, rc, _properties=None):
-    global LAST_CONNECT_FAILURE
-    # paho does not suppress callback exceptions: anything escaping here propagates
-    # out of loop_forever and kills the network thread, after which publish() queues
-    # into a dead loop and the bridge goes silent with nothing in the log.
-    try:
-        code = int(rc) if rc is not None else -1
-        if code == 0:
-            # Re-armed only on success, and only here. 2.6.21 cleared it in the
-            # preamble before rc was read, so a CONNACK that REFUSED the connection
-            # re-armed the unreachable message and the two failures cross-contaminated.
-            LAST_CONNECT_FAILURE = None
-            log(f"[HA MQTT] Connected to {MQTT_HOST}:{MQTT_PORT}", level="info")
-            cleanup_stale_discovery()
-            publish_discovery()
-            # The snapshot is taken under the lock the capture and health threads
-            # publish under, so this replay can never land after, and so overwrite, a
-            # newer state they already sent.
-            with _state.PUBLISH_LOCK:
-                snapshot = _state.snapshot_state()
-                if any(v is not None for v in snapshot.values()):
-                    publish_grouped_state(snapshot)
-        else:
-            # Gated: a refusing broker sends a CONNACK on every retry, so an ungated
-            # line here is one error every reconnect delay for as long as the
-            # credentials stay wrong -- thousands a day.
-            if LAST_CONNECT_FAILURE != f"rc={code}":
-                LAST_CONNECT_FAILURE = f"rc={code}"
-                log(
-                    f"[HA MQTT ERROR] Broker refused the connection with rc={code}"
-                    f" ({'bad credentials' if code in (4, 5) else 'see the MQTT spec'})",
-                    level="error",
-                )
-    except Exception as exc:
-        log_error_always(f"[HA MQTT ERROR] on_connect failed: {exc}")
+    code = int(rc) if rc is not None else -1
+    if code == 0:
+        log(f"[HA MQTT] Connected to {MQTT_HOST}:{MQTT_PORT}", level="info")
+        publish_discovery()
+        client.subscribe(MANUAL_RPC_COMMAND_TOPIC, qos=1)
+        client.subscribe(MANUAL_PAYLOAD_COMMAND_TOPIC, qos=1)
+        if ENABLE_PARAM_CONTROLS:
+            client.subscribe(RESTART_DTU_COMMAND_TOPIC, qos=1)
+            client.subscribe(f"{PARAM_COMMAND_PREFIX}+", qos=1)
+            if _params.current_display_values():
+                publish_param_state()
+        # Clear any retained payload on the command topics so a reconnect
+        # does not replay a stale PRESS command as a fresh RPC send.
+        client.publish(MANUAL_RPC_COMMAND_TOPIC, payload=b"", retain=True)
+        client.publish(MANUAL_PAYLOAD_COMMAND_TOPIC, payload=b"", retain=True)
+        if ENABLE_PARAM_CONTROLS:
+            client.publish(RESTART_DTU_COMMAND_TOPIC, payload=b"", retain=True)
+        if _state.has_any_state():
+            publish_grouped_state(_state.get_state_snapshot())
+    else:
+        log(f"[HA MQTT ERROR] Connection failed with rc={code}", level="error")
 
 
 def on_disconnect(_client, _userdata, rc, _properties=None):
-    try:
-        code = int(rc) if rc is not None else -1
-        if code != 0 and _state.RUNNING:
-            log(f"[HA MQTT] Disconnected (rc={code}), retrying...", level="warning")
-    except Exception as exc:
-        log_error_always(f"[HA MQTT ERROR] on_disconnect failed: {exc}")
+    code = int(rc) if rc is not None else -1
+    if code != 0 and _state.RUNNING_EVENT.is_set():
+        log(f"[HA MQTT] Disconnected (rc={code}), retrying...", level="warning")
 
 
-def on_connect_fail(_client=None, _userdata=None):
-    """paho reports an unreachable broker only here.
+def _handle_restart_dtu_press() -> bool:
+    """Route one "Restart DTU" button press to the active cloud path.
 
-    connect_async plus loop_start retries forever in the network thread, and on_connect
-    fires only on a CONNACK -- so its rc != 0 branch covers a broker that answers and
-    refuses, never one that is not there. Without this callback a wrong MQTT_HOST, a
-    stopped broker or a blocked port produced no output at all, while the parser went
-    on logging "Published to HA" for every payload.
-
-    One line per outage, not per retry: paho retries every few seconds and this would
-    otherwise fill the log. on_connect resets it, so a later outage is reported again.
+    Normal mode asks the real cloud (cloud_api.restart_dtu -- the portal's
+    own /remote/dtu/restart call); isolated mode replays the captured
+    c=26 dtu_rpc envelope on the local session
+    (proxy_server.send_dtu_restart).  Either way the dongle then reboots
+    and telemetry pauses for a minute or two; that is the intended effect,
+    not an error.  Like cloud_api.send_param, the cloud call runs
+    synchronously here.
     """
-    global LAST_CONNECT_FAILURE
-    if LAST_CONNECT_FAILURE == "unreachable":
+
+    # Lazy imports: proxy.py doesn't import this module, so this is safe at
+    # call time (same pattern as on_message and params.handle_command).
+    from .proxy import proxy_server
+
+    if ISOLATE_CLOUD:
+        sent = proxy_server.send_dtu_restart()
+        route = "local isolated-cloud socket"
+    else:
+        from . import cloud_api
+
+        sent, detail = cloud_api.restart_dtu()
+        route = f"cloud API ({detail})"
+    if sent:
+        log(f"[RESTART] DTU restart sent via {route}; dongle will reboot", level="info")
+    else:
+        log(f"[RESTART] DTU restart was not sent via {route}", level="warning")
+    return sent
+
+
+def on_message(_client, _userdata, msg):
+    # Lazy import: proxy.py doesn't import this module, so this is safe at
+    # call time; keeping it out of the top-level import avoids any risk of
+    # import-order issues between the two singletons (client / proxy_server).
+    from .proxy import proxy_server
+
+    # Drop retained command payloads: the broker redelivers them on every
+    # reconnect, which can trigger a stale RPC send.  We clear the retained
+    # payload and ignore the message.
+    if getattr(msg, "retain", False):
+        client.publish(msg.topic, payload=b"", retain=True)
+        log(f"[HA MQTT] Dropped retained command payload on {msg.topic}", level="warning")
         return
-    LAST_CONNECT_FAILURE = "unreachable"
-    log_error_always(
-        f"[HA MQTT] Cannot reach the broker at {MQTT_HOST}:{MQTT_PORT}. Retrying in the "
-        "background; nothing will be published to Home Assistant until it answers. "
-        "Check the host, the port, and that the broker is running."
-    )
+
+    if ENABLE_PARAM_CONTROLS and msg.topic.startswith(PARAM_COMMAND_PREFIX):
+        key = msg.topic[len(PARAM_COMMAND_PREFIX):]
+        if not key or "/" in key or key not in _params.CATALOG:
+            log(f"[PARAM] Ignored command for unknown parameter topic: {msg.topic}", level="warning")
+            return
+
+        # Parameter writes get their own throttle, independent of the
+        # manual RPC button.  As there, a monotonic clock prevents NTP or
+        # wall-clock changes from wedging the throttle.
+        global _last_param_write_ts
+        now = time.monotonic()
+        if now - _last_param_write_ts < _PARAM_WRITE_MIN_INTERVAL:
+            log(
+                f"[PARAM] Command for {key} dropped: only "
+                f"{now - _last_param_write_ts:.1f}s since last parameter "
+                f"write (minimum {_PARAM_WRITE_MIN_INTERVAL}s)",
+                level="warning",
+            )
+            return
+        _last_param_write_ts = now
+
+        payload_text = msg.payload.decode("utf-8", errors="ignore").strip()
+        if not payload_text:
+            log(f"[PARAM] Ignored empty command for {key}", level="warning")
+            return
+        # params.handle_command validates/encodes, registers the expected
+        # telemetry value, and routes the write.  HA state is deliberately
+        # not updated here; only a later confirmed frame may change it.
+        _params.handle_command(key, payload_text)
+        return
+
+    if ENABLE_PARAM_CONTROLS and msg.topic == RESTART_DTU_COMMAND_TOPIC:
+        payload = msg.payload.decode("utf-8", errors="ignore").strip()
+        if payload != RESTART_DTU_PRESS_PAYLOAD:
+            return
+        # Own throttle, longer than the other buttons': a restart knocks
+        # the dongle offline for a minute or two, so this guards against
+        # an accidental double-tap restarting it twice in a row.
+        global _last_restart_ts
+        now = time.monotonic()
+        if now - _last_restart_ts < _RESTART_MIN_INTERVAL:
+            log(
+                f"[RESTART] DTU restart dropped: only {now - _last_restart_ts:.1f}s "
+                f"since last restart (minimum {_RESTART_MIN_INTERVAL}s)",
+                level="warning",
+            )
+            return
+        _last_restart_ts = now
+        _handle_restart_dtu_press()
+        return
+
+    if msg.topic == MANUAL_RPC_COMMAND_TOPIC:
+        payload = msg.payload.decode("utf-8", errors="ignore").strip()
+        if payload != MANUAL_RPC_PRESS_PAYLOAD:
+            return
+        # Throttle: drop manual RPC sends that arrive faster than the minimum
+        # interval.  This prevents a retained-message replay storm (the broker
+        # redelivers retained messages on every reconnect) and protects the
+        # embedded dongle from being flooded.
+        global _last_manual_rpc_ts
+        # Monotonic clock: immune to wall-clock adjustments (NTP correction,
+        # manual time change) that could otherwise wedge the throttle open or
+        # shut on a host with intermittent time sync.
+        now = time.monotonic()
+        if now - _last_manual_rpc_ts < _MANUAL_RPC_MIN_INTERVAL:
+            log(
+                f"[HA MQTT] Manual RPC dropped: only {now - _last_manual_rpc_ts:.1f}s "
+                f"since last send (minimum {_MANUAL_RPC_MIN_INTERVAL}s)",
+                level="warning",
+            )
+            return
+        _last_manual_rpc_ts = now
+        sent = proxy_server.send_manual_rpc()
+        if sent:
+            log("[HA MQTT] Manual RPC button pressed — request sent to inverter", level="info")
+        else:
+            log("[HA MQTT] Manual RPC button pressed but inverter is not connected", level="warning")
+
+    elif msg.topic == MANUAL_PAYLOAD_COMMAND_TOPIC:
+        raw_text = msg.payload.decode("utf-8", errors="ignore")
+        if not raw_text.strip():
+            return
+        sent = proxy_server.send_manual_payload(raw_text)
+        if not sent:
+            log("[HA MQTT] Manual payload entered but inverter is not connected", level="warning")
 
 
 client.on_connect = on_connect
-client.on_connect_fail = on_connect_fail
 client.on_disconnect = on_disconnect
+client.on_message = on_message
 
 
 def start_mqtt() -> None:
@@ -400,6 +501,5 @@ def start_mqtt() -> None:
         client.loop_start()
     except Exception as exc:
         log(f"[HA MQTT ERROR] {exc}", level="error")
-
 
 

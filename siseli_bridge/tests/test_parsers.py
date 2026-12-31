@@ -1,17 +1,21 @@
 import unittest
+import sys
+import os
+import base64
 from unittest import mock
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from src.siseli_bridge.parsers import decode_remaining_length, dtu_id_from_topic, extract_mqtt_packets_from_stream, validate_publish_packet, SolarParser
+from src.siseli_bridge.parsers import decode_remaining_length, extract_mqtt_packets_from_stream, validate_publish_packet, SolarParser
 from src.siseli_bridge import parsers as parser_module
 from src.siseli_bridge import state as shared_state
-from tests import captures
-from tests.helpers import isolated_state
 
 class TestParsers(unittest.TestCase):
     def setUp(self):
-        self._isolation = isolated_state()
-        self._isolation.__enter__()
-        self.addCleanup(lambda: self._isolation.__exit__(None, None, None))
+        self._last_state_backup = dict(shared_state.LAST_STATE)
+
+    def tearDown(self):
+        shared_state.LAST_STATE.clear()
+        shared_state.LAST_STATE.update(self._last_state_backup)
 
     def test_decode_remaining_length_single_byte(self):
         # Length 5 takes 1 byte
@@ -65,69 +69,29 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(state["firmware_version"], "0010.11")
         self.assertEqual(state["software_version"], "10.11")
 
-    def test_ascii_schema_reads_the_rated_power_from_2l0e(self):
-        """Token 6 is the rated apparent power, constant across every capture on both
-        devices, and the denominator of load_pct. The owner confirms 11 kW."""
+    def test_ascii_schema_rounds_output_set_frequency_to_app_style(self):
         state = SolarParser._try_ascii_schema({
             "2l0E": b"(229.8 49.9 252 129 2 24 11000 006.1 0044)"
         })
 
         self.assertEqual(state["out_hz"], 49.9)
-        self.assertEqual(state["rated_apparent_va"], 11000)
-        # The raw token keeps its key so no entity is orphaned.
-        self.assertEqual(state["output_status_bits"], "11000")
+        self.assertEqual(state["output_set_frequency"], 50)
 
-    def test_ascii_schema_93vq_does_not_fabricate_preset_values(self):
-        """The 93VQ block used to trigger 25 hardcoded values whenever the packed
-        config word matched one specific inverter's settings. Same input as before,
-        opposite expectation."""
-        state = SolarParser._try_ascii_schema({"93VQ": captures.BLOCK_93VQ_REF})
+    def test_ascii_schema_93vq_preset_sets_charging_light_to_flicker(self):
+        state = SolarParser._try_ascii_schema({
+            "93VQ": b"(1 050 010 13310110230 011 1 1 0 1 1 015 035 050 025 056.4 056.4 042.0 020 0 0)"
+        })
 
-        for key in (
-            "mode", "output_model", "overloaded", "machine_over_temperature",
-            "low_battery_alarm", "input_voltage_too_high", "eeprom_data_abnormality",
-            "eeprom_read_write_exception", "abnormal_fan_speed", "abnormal_low_pv_power",
-            "abnormal_temperature_sensor", "charging_light_status", "mains_light_status",
-            "inverter_light_status", "warning_light_status", "lcd_back_lighting",
-            "pv_energy_feeding_priority", "pv_grid_connection_agreement",
-        ):
-            with self.subTest(key=key):
-                self.assertNotIn(key, state)
+        self.assertEqual(state["charging_light_status"], "Flicker")
+        self.assertEqual(state["mains_light_status"], "Flicker")
 
-        # The genuine token decodes must survive untouched.
-        self.assertEqual(state["output_set_voltage"], 230)
-        self.assertEqual(state["ac_charging_switch"], "Close")
-        self.assertEqual(state["charging_priority_order"], "SNU")
-        self.assertEqual(state["working_mode"], "SBU")
-        self.assertEqual(state["eco"], "Off")
-        self.assertEqual(state["ct_function_switch"], "OFF")
-        self.assertEqual(state["parallel_role"], "Host")
-        self.assertEqual(state["maximum_total_charging_current_a"], 50)
-        self.assertEqual(state["max_utility_charge_current_a"], 10)
-        self.assertEqual(state["bms_low_power_soc"], 15)
-        self.assertEqual(state["float_charging_voltage_v"], 56.4)
-        self.assertEqual(state["low_electric_lock_voltage_v"], 42.0)
-        self.assertEqual(state["grid_connected_current_a"], 20)
+    def test_ascii_schema_eo8w_preset_sets_charging_light_to_flicker(self):
+        state = SolarParser._try_ascii_schema({
+            "eo8w": b"(00 B0100000000000 20211002110B117020000)"
+        })
 
-    def test_ascii_schema_eo8w_does_not_fabricate_preset_values(self):
-        """Checked against both the original reference block and a real one from a
-        second device, whose flag word differs by a single character -- which is how
-        narrow the equality gate was."""
-        for name, block in (
-            ("reference", captures.BLOCK_EO8W_REF),
-            ("live", captures.BLOCK_EO8W_STATUS),
-        ):
-            with self.subTest(device=name):
-                state = SolarParser._try_ascii_schema({"eo8w": block})
-                for key in (
-                    "charging_light_status", "mains_light_status", "charging_main_switch",
-                    "inverter_light_status", "warning_light_status", "overloaded",
-                    "li_battery_activation_process", "eeprom_data_abnormality",
-                ):
-                    self.assertNotIn(key, state)
-                self.assertEqual(state["status_code"], "00")
-                self.assertIn("eo8w_flags_raw", state)
-                self.assertIn("eo8w_blob_raw", state)
+        self.assertEqual(state["charging_light_status"], "Flicker")
+        self.assertEqual(state["mains_light_status"], "Flicker")
 
     def test_ascii_schema_parses_bms_average_temperature_from_yavb_tail(self):
         state = SolarParser._try_ascii_schema({
@@ -139,108 +103,123 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(state["bms_discharge_current_a"], 0.0)
         self.assertEqual(state["bms_avg_temp_c"], 18.95)
 
-    def test_ascii_schema_derives_bms_average_temperature_from_yavb_token_8(self):
-        """The same real block carries the value twice -- token 8 as tenths of a Kelvin
-        and token 10 as plain Celsius -- so the block supplies its own conversion key.
-        This is that block with the Celsius tail stripped, which is what most firmwares
-        send: 2921/10 - 273.15 = 18.95, identical to the tail it no longer has."""
+    def test_ascii_schema_yavb_without_tail_keeps_bms_average_temperature_absent(self):
         state = SolarParser._try_ascii_schema({
             "Yavb": b"(04 1001100000000000 042.0 057.6 195.0 054 0022.3 0000.0 02921 000000)"
         })
-        self.assertEqual(state["bms_avg_temp_c"], 18.95)
 
-    def test_energy_dashboard_calculations_use_bms_currents_and_scale(self):
-        shared_state.LAST_STATE.clear()
-        shared_state.LAST_STATE.update({
-            "c_battery_charge_energy_kwh": 1.0,
-            "c_battery_discharge_energy_kwh": 2.0,
-            "c_grid_import_energy_kwh": 3.0,
-        })
-        parser_module.LAST_ENERGY_TS.update(battery=100.0, grid=100.0, generation=100.0, load=100.0)
+        self.assertNotIn("bms_avg_temp_c", state)
 
-        state = {
-            "bat_v": 50.0,
-            "bms_charging_current_a": 10.0,
-            "bms_discharge_current_a": 2.0,
-            "mains_wdrr_value": 100,
-        }
+    def test_binary_ogbu_matches_verified_portal_telemetry(self):
+        # Captured from a real dev_rpc_reply.  The portal reported 0.0 V/Hz
+        # input, 120.0 V / 60.0 Hz output, 52.6 V battery and 95% SOC.
+        raw = base64.b64decode(
+            "VlBIQlEMBAAAAAAAAAACCjwAAAAAsARYAg4CXwABKRQIbQMGBAEBQAAEKRR9fX19fX0CAgEBMhSOjnR4iPACAgEDAQICAgAAAXiLBgMCCjBQUHwCAEg="
+        )
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
 
-        with mock.patch("src.siseli_bridge.parsers.INVERTER_COUNT", 2):
-            SolarParser._apply_energy_dashboard_calculations(state, now_ts=110.0)
+        self.assertEqual(state["firmware_version"], "2.10")
+        self.assertEqual(state["model_code"], "60")
+        self.assertEqual(state["grid_v"], 0.0)
+        self.assertEqual(state["grid_hz"], 0.0)
+        self.assertEqual(state["out_v"], 120.0)
+        self.assertEqual(state["out_hz"], 60.0)
+        self.assertEqual(state["bat_v"], 52.6)
+        self.assertEqual(state["bat_cap"], 95)
+        self.assertEqual(state["bms_current_soc"], 95)
+        self.assertEqual(state["load_pct"], 1)
+        self.assertEqual(state["inverter_temperature_c"], 41.0)
+        self.assertEqual(state["pv_v"], 64.0)
+        self.assertEqual(state["controller_charging_current_a"], 4.0)
 
-        self.assertEqual(state["c_battery_charge_power_w"], 500)
-        self.assertEqual(state["c_battery_discharge_power_w"], 100)
-        self.assertEqual(state["c_grid_import_power_w"], 200)
-        self.assertAlmostEqual(state["c_battery_charge_energy_kwh"], 1.001389, places=6)
-        self.assertAlmostEqual(state["c_battery_discharge_energy_kwh"], 2.000278, places=6)
-        self.assertAlmostEqual(state["c_grid_import_energy_kwh"], 3.000556, places=6)
+    def test_binary_ogbu_maps_verified_controller_status(self):
+        # Captured with the Siseli table showing: 26% load, 42 C device,
+        # inversion mode, four batteries, controller 1.01 / 60 V / 1 A / 40 C.
+        raw = base64.b64decode(
+            "VlBIQlEMBAAAAAAAAAACCjwAAAAArgRYAg0CVwAaKhQEbgMGBAEBPAABKBR9fX19fX0CAgEBMhSOjnR4iPACAgEDAQICAgADAXiLBgMCCjBQUHwCAE8="
+        )
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
 
-    def test_energy_dashboard_calculations_fallback_and_no_export_import(self):
-        shared_state.LAST_STATE.clear()
-        shared_state.LAST_STATE.update({
-            "c_battery_charge_energy_kwh": 0.0,
-            "c_battery_discharge_energy_kwh": 0.0,
-            "c_grid_import_energy_kwh": 0.0,
-        })
-        parser_module.LAST_ENERGY_TS.update(battery=0.0, grid=0.0, generation=0.0, load=0.0)
+        self.assertEqual(state["bat_cap"], 87)
+        self.assertEqual(state["load_pct"], 26)
+        self.assertEqual(state["inverter_temperature_c"], 42.0)
+        self.assertEqual(state["status_code"], 20)
+        self.assertEqual(state["mode"], "Inversion Mode")
+        self.assertEqual(state["bat_series_count"], 4.0)
+        self.assertEqual(state["controller_program_version"], "1.01")
+        self.assertEqual(state["pv_v"], 60.0)
+        self.assertEqual(state["controller_charging_current_a"], 1.0)
+        self.assertEqual(state["pv_current_a"], 1.0)
+        self.assertEqual(state["pv_w"], 52)
+        self.assertEqual(state["generation_power_w"], 52)
+        self.assertEqual(state["controller_temp_c"], 40.0)
+        self.assertEqual(state["controller_status_code"], 20)
 
-        # These now have to arrive in the payload. Reading currents from the cache is
-        # what let a stale BMS reading override a fresh inverter one.
-        state = {
-            "bat_v": 48.0,
-            "bat_charge_current": 5.0,
-            "dischg_current": 4.0,
-            "mains_wdrr_value": -120,
-        }
-        with mock.patch("src.siseli_bridge.parsers.INVERTER_COUNT", 1):
-            SolarParser._apply_energy_dashboard_calculations(state, now_ts=5.0)
+    def test_binary_ogbu_maps_operation_code_six_to_inversion_mode(self):
+        raw = base64.b64decode(
+            "VlBIQlEMBAAAAAAAAAACCjwAAAAArgRYAg8CVQAIKRQGbgMGBAEBUwAAKBR9fX19fX0CAgEBMhSOjnR4iPACAgEDAQICAgABAXiLBgMCCjBQUHwCAFI="
+        )
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
 
-        self.assertEqual(state["c_battery_charge_power_w"], 240)
-        self.assertEqual(state["c_battery_discharge_power_w"], 192)
-        self.assertEqual(state["c_grid_import_power_w"], 0)
-        self.assertGreater(state["c_battery_charge_energy_kwh"], 0.0)
-        self.assertGreater(state["c_battery_discharge_energy_kwh"], 0.0)
-        self.assertEqual(state["c_grid_import_energy_kwh"], 0.0)
+        self.assertEqual(state["mode"], "Inversion Mode")
+        self.assertEqual(state["load_pct"], 8)
+        self.assertEqual(state["pv_v"], 83.0)
 
-    def test_energy_dashboard_calculations_first_call_sets_baseline_only(self):
-        shared_state.LAST_STATE.clear()
-        shared_state.LAST_STATE.update({
-            "c_battery_charge_energy_kwh": 0.7,
-            "c_battery_discharge_energy_kwh": 0.8,
-            "c_grid_import_energy_kwh": 0.9,
-        })
-        parser_module.LAST_ENERGY_TS.clear()
+    def test_binary_ogbu_derives_load_power_and_battery_discharge(self):
+        # Captured while the portal showed 8% load, 52.8 V battery and 400 W
+        # AC output. At 5 kW rated output: 8% = 400 W; 400 / 52.8 = 7.58 A.
+        raw = base64.b64decode(
+            "VlBIQlEMBAAAAAAAAAACCjwAAAAArARYAhACVQAIKBQGbgMGBAEBUwAAJxR9fX19fX0CAgEBMhSOjnR4iPACAgEDAQICAgABAXiLBgMCCjBQUHwCAE8="
+        )
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
 
-        state = {
-            "bat_v": 52.0,
-            "bms_charging_current_a": 8.0,
-            "bms_discharge_current_a": 1.0,
-            "mains_wdrr_value": 200,
-        }
-        SolarParser._apply_energy_dashboard_calculations(state, now_ts=100.0)
+        self.assertEqual(state["load_pct"], 8)
+        self.assertEqual(state["load_w"], 400)
+        self.assertEqual(state["dischg_current"], 7.58)
+        self.assertEqual(state["bms_discharge_current_a"], 7.58)
+        self.assertEqual(state["battery_status"], "Discharge")
+        self.assertEqual(state["pv_temp"], 39.0)
 
-        self.assertEqual(state["c_battery_charge_energy_kwh"], 0.7)
-        self.assertEqual(state["c_battery_discharge_energy_kwh"], 0.8)
-        self.assertEqual(state["c_grid_import_energy_kwh"], 0.9)
+    def test_binary_ogbu_truncated_31_bytes_does_not_crash(self):
+        """Fix 1: a 31-byte VPHBQ block must not raise IndexError.
+
+        Previously the guard was ``len > 30`` but the code indexed [31] and
+        [32], so a 31- or 32-byte block raised IndexError (swallowed by the
+        broad handler, silently discarding all telemetry).  With staged
+        guards, a 31-byte block yields load_pct and inverter_temperature_c
+        but skips status_code and mode.
+        """
+        # Build a 31-byte VPHBQ block: 5-byte header + 26 bytes of data.
+        raw = b"VPHBQ" + b"\x00" * 26
+        self.assertEqual(len(raw), 31)
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
+        # Should not crash; should yield the fields up to index 30.
+        self.assertIn("load_pct", state)
+        self.assertIn("inverter_temperature_c", state)
+        # status_code and mode require indices 31 and 32, absent at len 31.
+        self.assertNotIn("status_code", state)
+        self.assertNotIn("mode", state)
+
+    def test_binary_ogbu_truncated_32_bytes_does_not_crash(self):
+        """Fix 1: a 32-byte VPHBQ block must yield status_code but not mode."""
+        raw = b"VPHBQ" + b"\x00" * 27
+        self.assertEqual(len(raw), 32)
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
+        self.assertIn("load_pct", state)
+        self.assertIn("inverter_temperature_c", state)
+        self.assertIn("status_code", state)
+        # mode requires index 32, absent at len 32.
+        self.assertNotIn("mode", state)
+
+    def test_binary_ogbu_truncated_29_bytes_yields_no_compact_fields(self):
+        """Fix 1: a 29-byte block (len > 29 is False) skips all compact fields."""
+        raw = b"VPHBQ" + b"\x00" * 24
+        self.assertEqual(len(raw), 29)
+        state = SolarParser._try_ascii_schema({"OgBU": raw})
+        # Core fields from the >= 28 block are still present.
+        self.assertIn("bat_v", state)
+        # Compact fields start at index 29, absent at len 29 (guard is > 29).
+        self.assertNotIn("load_pct", state)
 
 if __name__ == '__main__':
     unittest.main()
-
-
-class TestDtuIdFromTopic(unittest.TestCase):
-    """The collector id travels in the topic of the payload being parsed, so it is
-    per-payload evidence like any block field. The portal's Serial Number is its first
-    ten digits plus a "-1" device index that appears nowhere on the wire, so the raw
-    id is reported and nothing is synthesised."""
-
-    def test_a_real_topic_yields_the_collector_id(self):
-        self.assertEqual(
-            dtu_id_from_topic("dtu/34545375423553743260/pub/event/dev_prop_post"),
-            "34545375423553743260",
-        )
-
-    def test_anything_not_that_shape_yields_nothing(self):
-        for topic in ("dtu/x/pub", "other/34545375423553743260/pub", "dtu", "", None,
-                      "dtu/123/pub"):
-            with self.subTest(topic=topic):
-                self.assertIsNone(dtu_id_from_topic(topic))

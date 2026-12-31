@@ -1,135 +1,182 @@
-# ☀️ Siseli Inverter Bridge for Home Assistant
+# ☀️ Siseli Inverter Bridge — Extended (split-phase, writable controls, full cloud isolation)
 
-[![Version](https://img.shields.io/badge/version-2.6.25-blue.svg)](siseli_bridge/CHANGELOG.md)
-[![CI](https://github.com/fadmaz/siseli-ha/actions/workflows/ci.yml/badge.svg)](https://github.com/fadmaz/siseli-ha/actions/workflows/ci.yml)
-[![HA Add-on](https://img.shields.io/badge/Home%20Assistant-Add--on-green.svg)](https://www.home-assistant.io/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
+A Home Assistant add-on that runs a **Siseli-compatible solar inverter fully locally**:
+it decodes the telemetry the inverter's WiFi dongle already sends to the vendor cloud,
+publishes it to Home Assistant through MQTT auto-discovery, and — unlike a read-only
+mirror — can also **write the inverter's parameters back** and even **replace the
+vendor cloud entirely** with a local "fake cloud", so the plant keeps working with
+no internet and no vendor account.
 
-<img src="siseli_bridge/icon.png" alt="" width="140" align="right">
+Developed and run in production on a **PowMr POW-RELAB 5 kW split-phase (110/220 V,
+48 V battery)** inverter in Cuba, where the internet connection is unreliable enough
+that depending on a cloud in another continent is not an option.
 
-A Home Assistant add-on that reads your Siseli-compatible solar inverter **locally**, by
-decoding the telemetry it already sends to the vendor cloud — and publishes it to Home
-Assistant through MQTT auto-discovery.
-
-Your inverter keeps talking to the cloud, so the official mobile app carries on working.
-The bridge sits in the path and relays that connection unchanged; it reads the telemetry
-on the way through and never injects anything into it. The only frames it originates
-toward the inverter are the ARP replies that put it in the path.
-
-**207 sensors across 7 devices**, 143 enabled on a fresh install. No cloud API, no
-polling, no credentials for anything but your own broker.
-
-> **Acknowledgment:** an expanded and generalized fork of the original work at
-> [yuraantonov11/siseli-ha](https://github.com/yuraantonov11/siseli-ha). Huge thanks to
-> the original author.
+> **Lineage:** this is an independent, heavily extended continuation of
+> [yuraantonov11/siseli-ha](https://github.com/yuraantonov11/siseli-ha) (the original
+> bridge) via the generalized fork [fadmaz/siseli-ha](https://github.com/fadmaz/siseli-ha).
+> See [`NOTICE`](NOTICE) for attribution and licensing details.
 
 ---
 
-## Install
+## What it does
 
-**Settings → Add-ons → Add-on Store → ⋮ → Repositories**, then add:
+- **Full local telemetry** for split-phase PowMr units (capture definition `713`):
+  grid voltage/frequency and presence, L1/L2 output voltage, current and power,
+  PV voltage/power, battery voltage/current/SOC from the inverter's BMS view,
+  load percentage, temperatures, operating mode, alarms, and daily/cumulative
+  energy figures — published as Home Assistant entities via MQTT discovery.
+- **Writable parameter controls (31 parameters):** output mode, charger priority,
+  voltage points, charge currents, battery type and cut-offs, back-to-grid and
+  back-to-discharge points, and more — exposed as Home Assistant `number`/`select`
+  entities and written to the inverter.
+- **Two control paths:**
+  - *Isolated mode:* parameters are written locally, encoded as the same `ci`
+    configuration frames the cloud would send down to the dongle.
+  - *Non-isolated mode:* parameters are written through the **official Siseli
+    cloud API**, reproducing the web portal's own signed requests, while
+    telemetry still comes from the local interception.
+- **Full cloud isolation (`ISOLATE_CLOUD`):** the add-on impersonates the Siseli
+  cloud toward the dongle — local MQTT broker endpoint, HTTP report endpoints and
+  DNS answers — and acknowledges the dongle's traffic with app-parity replies, so
+  the inverter behaves exactly as if the cloud were up. Optionally reboots the
+  LAN modem automatically at the moment isolation is switched on (the field
+  ritual that makes the dongle land on the fake cloud).
+- **DTU restart** from Home Assistant, through the same portal flow the vendor
+  app uses.
+- **Fail-safe by design:** if the add-on stops in non-isolated mode, the inverter
+  simply keeps talking to the real cloud and the official app keeps working.
 
-```
-https://github.com/fadmaz/siseli-ha
-```
+## How it works (the mechanism)
 
-Install **Siseli Inverter Bridge**, then follow
-**[the documentation](siseli_bridge/DOCS.md)** — requirements, every configuration
-option, network setup and troubleshooting. Home Assistant renders that same page on the
-add-on's **Documentation** tab once it is installed.
+1. **Getting in the path.** With `AUTO_INTERCEPT` on, the add-on uses ARP
+   interception so the dongle's packets reach the Home Assistant host; it then
+   reassembles the TCP stream toward the Siseli cloud MQTT endpoint
+   (`8.212.18.157:1883`) and extracts the MQTT PUBLISH frames. (A router-level
+   redirect of that host to the HA host works too.)
+2. **Decoding.** Siseli payloads are JSON envelopes of base64 blocks keyed by
+   four-character names; each block is a register image read by offset. This
+   fork's parser implements the map for the split-phase POW-RELAB family
+   (definition `713`), which the upstream projects — built on single-phase
+   230 V units — do not decode.
+3. **Publishing.** Decoded values are published to your own MQTT broker with
+   Home Assistant auto-discovery, so entities appear on their own, with
+   availability tracking and retained state.
+4. **Relaying or replacing the cloud.** In normal mode the cloud connection is
+   forwarded onward untouched, so the vendor app keeps working. In isolated
+   mode the bridge terminates the dongle's cloud protocols locally instead:
+   DNS for the vendor hosts resolves to the bridge, the HTTP reporting
+   endpoints answer like the real portal, and every downlink the dongle
+   expects (session acks, keep-alives, configuration echoes) is generated
+   locally with the same reply ids and tokens the real cloud uses.
+5. **Writing parameters.** A change in Home Assistant is encoded into the
+   protocol's configuration frame (`CSPA`/`ci`, address + raw value) and
+   delivered to the dongle in isolated mode, or sent through the signed
+   cloud-API write (`/remote/device/config/write`) in non-isolated mode.
+   Confirmation always comes from the telemetry read-back, never from the
+   send alone.
 
----
+## Requirements
 
-## How it works
+- Home Assistant OS with the **Mosquitto broker** add-on (or any MQTT broker
+  reachable by the add-on).
+- The inverter/dongle and the Home Assistant host on the **same LAN** (ARP
+  interception is a Layer-2 technique).
+- A Siseli-platform inverter. Verified in depth on the **PowMr POW-RELAB
+  5KW-SPLIT (5KU)**. Other Siseli-based brands (Solar of Things, Taico,
+  SunSaviour, …) may work with the upstream block maps; the split-phase map
+  here is specific to the POW-RELAB family.
 
-Your inverter's WiFi dongle publishes telemetry over MQTT to the Siseli cloud at
-`8.212.18.157:1883`. The add-on:
+## Installation
 
-1. **Puts itself in the path** using ARP interception, so the inverter's packets reach
-   the Home Assistant host.
-2. **Reassembles the TCP stream** and pulls out the MQTT PUBLISH frames.
-3. **Decodes the payload** — base64 blocks keyed by four-character names (`2ONL`, `WdRR`,
-   `Yavb`, …), each a list of space-separated values read by position.
-4. **Publishes to your broker** with MQTT auto-discovery, so entities appear on their own.
-5. **Forwards the cloud connection onward**, unchanged, along with everything the router
-   sends back. Of the inverter's own traffic, that connection is all it relays by default:
-   the rest (DNS, NTP, …) is dropped unless you enable
-   `FORWARD_ALL_INVERTER_TRAFFIC` — see
-   [A caveat on forwarding](siseli_bridge/DOCS.md#a-caveat-on-forwarding).
+1. In Home Assistant: **Settings → Add-ons → Add-on Store → ⋮ → Repositories**,
+   add:
+   ```
+   https://github.com/amorejon1995-hash/siseli-bridge-ha
+   ```
+2. Install **Siseli Inverter Bridge** from the store.
+3. Configure at least:
+   - `MQTT_HOST` / `MQTT_PORT` / `MQTT_USER` / `MQTT_PASSWORD` — your broker.
+   - `INVERTER_IP` — the dongle/inverter LAN address; `ROUTER_IP` — your gateway.
+   - `AUTO_INTERCEPT: true` (or set up the router redirect instead).
+4. Start the add-on. Entities appear under the MQTT integration within a
+   minute of the dongle's next telemetry burst.
+5. **For parameter writes through the cloud API** (non-isolated mode), also set
+   `SISELI_PORTAL_USER` / `SISELI_PORTAL_PASSWORD` (your Siseli portal account)
+   and `SISELI_PORTAL_DEVICE_ID` / `SISELI_PORTAL_STATION_ID` (your plant's
+   identifiers, visible in the portal's device list requests).
+6. **For isolated mode**, set `ISOLATE_CLOUD: true` and restart the add-on,
+   then power-cycle or reboot the path so the dongle re-resolves the vendor
+   hosts — with `MODEM_REBOOT_ON_ISOLATE: true` and `MODEM_PASSWORD` set
+   (TP-Link TD-W8961N flow), the bridge reboots the modem itself a couple of
+   seconds after the fake cloud is up. Keep `ENABLE_APP_ACK: true` so the
+   dongle receives the acknowledgements it expects.
 
-It never terminates a connection and never opens a listening socket. It observes, decodes,
-and relays.
+> ⚠️ One register is deliberately **never written** by this add-on: the
+> inverter's serial **baud-rate register (address `0x14`)**. Changing it can
+> permanently break dongle communication. Leave it alone in any fork too.
 
-**What this means in practice:** if the add-on stops, your inverter keeps working and the
-vendor app keeps working. You lose the Home Assistant sensors, nothing else.
+## Key configuration options
 
----
+| Option | Meaning |
+|---|---|
+| `MQTT_HOST`, `MQTT_PORT`, `MQTT_USER`, `MQTT_PASSWORD` | Broker the bridge publishes to |
+| `INVERTER_IP`, `ROUTER_IP` | Dongle and gateway addresses on your LAN |
+| `AUTO_INTERCEPT` | ARP interception to get in the traffic path |
+| `ISOLATE_CLOUD` | Replace the vendor cloud locally (fake cloud) |
+| `ENABLE_APP_ACK` | App-parity acknowledgements toward the dongle |
+| `ENABLE_PARAM_CONTROLS` | Expose the 31 writable parameters in HA |
+| `ENABLE_LIVE_POLLING` | Active RPC polling of the dongle between bursts |
+| `MODEM_REBOOT_ON_ISOLATE`, `MODEM_PASSWORD` | Automatic modem reboot when isolation starts |
+| `SISELI_PORTAL_USER`, `SISELI_PORTAL_PASSWORD` | Portal account (cloud-API writes only) |
+| `SISELI_DTU_SERIAL`, `SISELI_DTU_ID` | Your dongle's serial / portal DTU id (DTU restart) |
+| `SISELI_PORTAL_DEVICE_ID`, `SISELI_PORTAL_STATION_ID` | Your plant's portal identifiers (cloud-API writes) |
+| `RATED_OUTPUT_POWER_W` | Inverter rating used for load percentage |
 
-## Known limitations
+The full option list with defaults is in
+[`siseli_bridge/config.yaml`](siseli_bridge/config.yaml); release history in
+[`siseli_bridge/CHANGELOG.md`](siseli_bridge/CHANGELOG.md).
 
-**45 of the 207 sensors read `Unknown` and cannot be decoded.** Earlier versions filled them
-with hardcoded constants — fault flags that could never report a fault, a `Mode` that was
-a fixed string in the source. Those were removed in 2.6.1. The entities remain, disabled
-by default, and publish an explicit "no value" rather than a comforting lie. If your
-inverter emits blocks that would decode them, an issue with a capture is welcome.
+## 🇪🇸 En español
 
-If instead *every* sensor reads `Unknown`, that is a different situation entirely: your
-inverter speaks a protocol this add-on does not decode. The log says so in one line —
-see [Every sensor reads Unknown](https://github.com/fadmaz/siseli-ha/blob/main/siseli_bridge/DOCS.md#every-sensor-reads-unknown).
+Este add-on de Home Assistant hace funcionar un inversor compatible con la
+plataforma **Siseli** (probado en producción con un **PowMr POW-RELAB 5 kW
+split-phase 110/220 V**) de forma **totalmente local**: intercepta en la red
+local el tráfico que el dongle WiFi envía a la nube del fabricante, decodifica
+la telemetría (bloques base64 del protocolo propietario; mapa de registros de
+la familia split-phase, definición `713`) y la publica en Home Assistant por
+MQTT con auto-descubrimiento.
 
-**Two current sources disagree, and there is no way to tell which is right.** The BMS and
-the inverter's own ammeter can differ by a factor of two or more, in either direction. The
-official app displays both and they disagree there too. The bridge uses the BMS figure and
-logs `[ENERGY SOURCE DISAGREEMENT]` when the two diverge, rather than silently picking a
-winner. Settling this needs a clamp meter on the DC bus.
+A diferencia de los proyectos originales, de los que desciende, este además:
 
-**Block positions were reverse-engineered from one device.** There is no published schema.
-Values are read by position from blocks whose meaning was inferred. Where a position was
-not understood, nothing is published.
+- **escribe los parámetros del inversor** (31 controles: modo de salida,
+  prioridades de carga, voltajes, corrientes, cortes de batería…), en modo
+  aislado con las mismas tramas `ci` que enviaría la nube, y en modo normal a
+  través de la **API oficial de la nube Siseli**, firmando las peticiones como
+  el portal web;
+- **sustituye por completo a la nube** (`ISOLATE_CLOUD`): nube falsa local con
+  DNS, endpoints HTTP y acuses idénticos a los del servidor real, con reinicio
+  automático opcional del módem al activar el aislamiento;
+- reinicia el DTU desde Home Assistant y confirma cada escritura leyendo la
+  telemetría, nunca fiándose solo del envío.
 
----
+**Instalación:** añade este repositorio en la tienda de add-ons de Home
+Assistant, instala *Siseli Inverter Bridge*, configura el broker MQTT y las IP
+del inversor y del router, y arranca. Los detalles están en la sección
+*Installation* de arriba. El registro de baudios del inversor (dirección
+`0x14`) no se escribe nunca: tocarlo puede dejar el dongle incomunicado.
 
----
+## Credits and license
 
-## Supported hardware
+Original bridge by **yuraantonov11**; generalized fork by **fadmaz** (MIT);
+this extended continuation was written by an **AI assistant**, working under
+the direction of the repository's owner, who led the process, made the
+design decisions and validated everything on the real hardware. See
+[`NOTICE`](NOTICE) for the full attribution chain and [`LICENSE`](LICENSE)
+(MIT) for the parts authored in this repository.
 
-Anything using the Siseli IoT cloud platform, which includes inverters sold as:
+## Disclaimer
 
-Solar of Things · LUMINOUS NEO · SUN WISE · Queen Tech · LIB Life · Sun house · LeiLing ·
-SunSaviour · ECOmenic · HC solar · 沐能低碳 · PowMr · Taico
-
-**Verified in detail:** one device — `HPVINV04`, firmware `0010.11`, two inverters in
-parallel with a 32-cell battery bank. Its captures are byte-faithful fixtures in the test
-suite, and the decoded values are checked against the official app.
-
-Other brands on that list are reported to work but are not covered by captures. If you
-have one, a debug capture is the single most useful contribution you can make — see
-[Troubleshooting](siseli_bridge/DOCS.md#your-inverter-is-not-decoded).
-
----
-
----
-
-## Contributing
-
-Development setup, test conventions, how to add a capture from your own inverter, and the
-release checklist are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-Release history is in [`siseli_bridge/CHANGELOG.md`](siseli_bridge/CHANGELOG.md), which
-Home Assistant also renders on the add-on's **Changelog** tab.
-
-Bug reports: use the [issue templates](.github/ISSUE_TEMPLATE/). Always include your
-add-on version and a scrubbed log — this project's experience is that almost every real
-defect was found by running it on someone's hardware, not by reading the code.
-
----
-
----
-
-## License
-
-[MIT](LICENSE), covering the contributions made in this repository.
-
-The [upstream project](https://github.com/yuraantonov11/siseli-ha) this was forked from
-carries no licence of its own, so that grant cannot extend to it. [`NOTICE`](NOTICE) sets
-out the distinction, and lists the licences of the bundled dependencies.
+Reverse-engineered for interoperability with hardware you own. Not
+affiliated with Siseli / Solar of Things or PowMr. Use at your own risk —
+you are modifying how a power device is controlled; keep the vendor's
+safety protections (and your own guardians) in place.
