@@ -27,6 +27,14 @@ SENSORS: Dict[str, Dict[str, object]] = {
     "pi30_rated_ac_out_va": sensor("PI31 - Rated Output Apparent Power", unit="VA", device_class="apparent_power", icon="mdi:flash", entity_category="diagnostic"),
     "pi30_rated_ac_out_w": sensor("PI31 - Rated Output Active Power", unit="W", device_class="power", icon="mdi:flash", entity_category="diagnostic"),
     "pi30_firmware_version": sensor("PI31 - Firmware Version", icon="mdi:chip", entity_category="diagnostic"),
+    # PI31 QPIRI: battery thresholds and charge settings decoded by pi30.py.
+    "pi30_rated_bat_v": sensor("PI31 - Rated Battery Voltage", unit="V", device_class="voltage", icon="mdi:battery", entity_category="diagnostic"),
+    "pi30_bat_recharge_v": sensor("PI31 - Return to Battery Voltage", unit="V", device_class="voltage", icon="mdi:battery-arrow-up", entity_category="diagnostic"),
+    "pi30_bat_under_v": sensor("PI31 - Low Battery Cut-off Voltage", unit="V", device_class="voltage", icon="mdi:battery-alert", entity_category="diagnostic"),
+    "pi30_bat_bulk_v": sensor("PI31 - Bulk Charging Voltage", unit="V", device_class="voltage", icon="mdi:battery-charging-high", entity_category="diagnostic"),
+    "pi30_bat_float_v": sensor("PI31 - Float Charging Voltage", unit="V", device_class="voltage", icon="mdi:battery-charging-medium", entity_category="diagnostic"),
+    "pi30_max_ac_charge_current": sensor("PI31 - Max AC Charging Current", unit="A", device_class="current", icon="mdi:current-ac", entity_category="diagnostic"),
+    "pi30_max_charge_current": sensor("PI31 - Max Total Charging Current", unit="A", device_class="current", icon="mdi:current-dc", entity_category="diagnostic"),
 
     # Info / identity
     "dtu_id": sensor("Device Info - Collector ID", icon="mdi:identifier", entity_category="diagnostic"),
